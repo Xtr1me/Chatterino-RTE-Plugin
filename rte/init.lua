@@ -4,15 +4,44 @@ local base = "https://ext.rte.net.ru:8443"
 local badges,staff,styles,assigned,images = {},{},{},{},{}
 local seen, busy, pending = {},0,{}
 local tick=0
+-- Share one request slot between the RTE catalogue, paints and image probes.
+local httpQueue={}
+local networkActive=false
+local nextNetworkTick=0
+local function beginNetwork()
+    if networkActive or tick<nextNetworkTick then return false end
+    networkActive=true
+    return true
+end
+local function endNetwork(ok)
+    networkActive=false
+    nextNetworkTick=tick+(ok and 1 or 15)
+end
 local function get(path,cb)
-    local r=c2.HTTPRequest.create(c2.HTTPMethod.Get,base..path)
-    r:set_timeout(10000)
-    r:on_success(function(res)
-        local ok,data=pcall(json.parse,res:data())
-        cb(ok and data or nil)
+    httpQueue[#httpQueue+1]={path=path,callback=cb}
+end
+local function pumpGet()
+    if #httpQueue==0 or not beginNetwork() then return end
+    local item=table.remove(httpQueue,1)
+    local completed=false
+    local function finish(data)
+        if completed then return end
+        completed=true
+        endNetwork(data~=nil)
+        local ok,err=pcall(item.callback,data)
+        if not ok then print("RTE request:",err) end
+    end
+    local started=pcall(function()
+        local r=c2.HTTPRequest.create(c2.HTTPMethod.Get,base..item.path)
+        r:set_timeout(8000)
+        r:on_success(function(res)
+            local ok,data=pcall(json.parse,res:data())
+            finish(ok and data or nil)
+        end)
+        r:on_error(function() finish(nil) end)
+        r:execute()
     end)
-    r:on_error(function() cb(nil) end)
-    r:execute()
+    if not started then finish(nil) end
 end
 local function catalog(path,target)
     get("/api/"..path,function(data)
@@ -78,7 +107,7 @@ end
 local iconPending, iconQueue = {}, {}
 local iconQueueHead, iconQueueTail, iconQueued = 1, 0, 0
 local iconActive = 0
-local iconMaxActive, iconMaxQueued, iconCacheLimit = 4, 128, 256
+local iconMaxActive, iconMaxQueued, iconCacheLimit = 1, 8, 256
 local iconCacheOrder, iconGeneration = {}, 0
 
 local function u16le(data, pos)
@@ -160,13 +189,14 @@ local function storeIcon(url, entry)
 end
 
 local pumpIcons
-local function finishIcon(url, width, height)
+local function finishIcon(url, width, height, success)
     if not iconPending[url] then return end
-    if not width or not height then width=iconPending[url]; height=width end
+    if success and (not width or not height) then width=iconPending[url]; height=width end
     iconPending[url] = nil
     iconActive = math.max(0, iconActive - 1)
+    endNetwork(success)
 
-    local entry = {ready=true, width=width, height=height}
+    local entry = {ready=true, width=width, height=height, retryAt=not success and tick+30 or nil}
     if width and height and width > 0 and height > 0 and
        width <= 16384 and height <= 16384 then
         local scale = 18 / math.max(width, height)
@@ -174,11 +204,10 @@ local function finishIcon(url, width, height)
         if ok then entry.image = image end
     end
     storeIcon(url, entry)
-    pumpIcons()
 end
 
 pumpIcons = function()
-    while iconActive < iconMaxActive and iconQueued > 0 do
+    while iconActive < iconMaxActive and iconQueued > 0 and #httpQueue==0 and beginNetwork() do
         local url = iconQueue[iconQueueHead]
         iconQueue[iconQueueHead] = nil
         iconQueueHead = iconQueueHead + 1
@@ -200,22 +229,27 @@ pumpIcons = function()
                         return w, h
                     end)
                     if parsed then
-                        finishIcon(url, width, height)
+                        finishIcon(url, width, height, true)
                     else
-                        finishIcon(url)
+                        finishIcon(url,nil,nil,true)
                     end
                 end)
                 request:on_error(function() finishIcon(url) end)
                 local started = pcall(function() request:execute() end)
                 if not started then finishIcon(url) end
             end
+        else
+            endNetwork(false)
         end
     end
 end
 
 local function prepareIcon(url, isStaff)
     if type(url) ~= "string" or url == "" then return true end
-    if images[url] and images[url].ready then return true end
+    if images[url] and images[url].ready then
+        if not images[url].retryAt or images[url].retryAt>tick then return true end
+        images[url]=nil
+    end
     if iconPending[url] then return false end
     if not url:match("^https://") then
         storeIcon(url, {ready=true})
@@ -227,7 +261,6 @@ local function prepareIcon(url, isStaff)
     iconQueueTail = iconQueueTail + 1
     iconQueue[iconQueueTail] = url
     iconQueued = iconQueued + 1
-    pumpIcons()
     return false
 end
 
@@ -296,7 +329,7 @@ local function appendPaint(copy,nick,chars,trailing,p,stops)
         elseif (p.angle or 90)%360>180 then x=1-x end
         copy:append_element({
             type="text",text=c,style=nick.style,flags=nick.flags,
-            color=color(stops,x),link=nick.link,
+            color=color(stops,x),link=(nick.link and nick.link.value~="" and nick.link or nil),
             trailing_space=i==#chars and trailing
         })
         -- Chatterino's API clears the initial tooltip when a link is set.
@@ -305,6 +338,63 @@ local function appendPaint(copy,nick,chars,trailing,p,stops)
     end
 end
 
+-- Older forks expose a message constructor but no clone method.
+local function prefixCopy(message, elements, first)
+    if type(message.clone)=="function" then
+        local copy=message:clone()
+        local dst=copy:elements()
+        for i=#dst,first,-1 do dst:erase(i) end
+        return copy
+    end
+    -- Reconstruct regular chat messages from the exposed fields.
+    -- Special messages can have internal data unavailable to Lua.
+    local flags=message.flags
+    local excluded={"ReplyMessage","SubscribedThread","RedeemedChannelPointReward",
+                    "Subscription","SharedMessage","CheerMessage","AutoMod",
+                    "System","Timeout","ModerationAction"}
+    for _,name in ipairs(excluded) do
+        local flag=c2.MessageFlag[name]
+        if type(flags)=="number" and type(flag)=="number" and (flags & flag)~=0 then
+            return nil
+        end
+    end
+    local init={}
+    for _,key in ipairs({"flags","id","search_text","message_text","login_name",
+                         "display_name","localized_name","user_id","channel_name",
+                         "username_color","timestamp","parse_time","server_received_time",
+                         "highlight_color"}) do
+        local ok,value=pcall(function() return message[key] end)
+        if ok and value~=nil then init[key]=value end
+    end
+    -- The older constructor can copy native element references, while its
+    -- append_element method accepts only initialization tables.
+    init.elements={}
+    for i=1,first-1 do init.elements[i]=elements[i] end
+    return {
+        rteInit=init,
+        append_element=function(self,element)
+            self.rteInit.elements[#self.rteInit.elements+1]=element
+        end,
+        elements=function(self) return self.rteInit.elements end
+    }
+end
+
+local function finishCopy(copy)
+    if type(copy)~="table" or not copy.rteInit then return copy end
+    local source=copy.rteInit.elements
+    local result=c2.Message.new(copy.rteInit)
+    local actual=result:elements()
+    if #actual~=#source then error("Message element count changed") end
+    for i,e in ipairs(source) do
+        if actual[i].type~=e.type then error("Message element type changed") end
+        if type(e)=="table" and e.tooltip==paintMarker then
+            actual[i].tooltip=paintMarker
+        end
+    end
+    return result
+end
+
+local reportedBadge,reportedPaint=false,false
 local function decorate(ch,m,id,p)
     local es=m:elements()
     local first,last,marked,hasStaff,hasBadge=usernameRun(es)
@@ -316,18 +406,28 @@ local function decorate(ch,m,id,p)
 
     local chars=addPaint and usernameChars(es,first,last,marked)
     if addPaint and #chars==0 then return end
-    local copy=m:clone()
-    local dst=copy:elements()
-    for i=#dst,first,-1 do dst:erase(i) end
-    if addStaff then icon(copy,staff[id],true) end
-    if addBadge then icon(copy,badges[id],false) end
+    local copy=prefixCopy(m,es,first)
+    if not copy then return end
+    local addedIcon=false
+    if addStaff then addedIcon=icon(copy,staff[id],true) or addedIcon end
+    if addBadge then addedIcon=icon(copy,badges[id],false) or addedIcon end
+    if not addedIcon and not addPaint then return false end
     if addPaint then
         appendPaint(copy,es[first],chars,es[last].trailing_space,p,p.stops)
     else
         for i=first,last do copy:append_element(es[i]) end
     end
     for i=last+1,#es do copy:append_element(es[i]) end
-    ch:replace_message(m,copy)
+    ch:replace_message(m,finishCopy(copy))
+    if addedIcon and not reportedBadge then
+        reportedBadge=true
+        print("RTE: badge applied")
+    end
+    if addPaint and not reportedPaint then
+        reportedPaint=true
+        print("RTE: paint applied")
+    end
+    return true
 end
 
 local maxAnimatedMessages=6
@@ -348,16 +448,15 @@ local function frameFor(id,now)
         cached={hex=hex,stops=paletteStops(hex)}
         frameCache[id]=cached
     end
-    return index,cached.stops
+    return hex,cached.stops
 end
 
-local function animate(ch)
+local function animate(ch,now)
     local name=ch:get_name()
     if name~=animationChannel then
         animationChannel=name
         lastFrames={}
     end
-    local now=c2.DateTime.current_utc():to_unix_milliseconds()
     local messages=ch:message_snapshot(animationSnapshot)
     local nextFrames={}
     local count=0
@@ -366,24 +465,24 @@ local function animate(ch)
         local paintId=assigned[m.user_id]
         local p=styles[paintId]
         if m.id~="" and p and p["function"]=="URL" and animations[paintId] then
-            local index,stops=frameFor(paintId,now)
+            local hex,stops=frameFor(paintId,now)
             if stops then
                 local es=m:elements()
                 local first,last,marked=usernameRun(es)
                 if first and marked then
                     count=count+1
-                    local frameKey=paintId..":"..index
+                    local frameKey=paintId..":"..hex
                     if lastFrames[m.id]~=frameKey then
                         local chars=usernameChars(es,first,last,true)
                         if #chars>0 then
-                            local copy=m:clone()
-                            local dst=copy:elements()
-                            for j=#dst,first,-1 do dst:erase(j) end
-                            appendPaint(copy,es[first],chars,
-                                        es[last].trailing_space,p,stops)
-                            for j=last+1,#es do copy:append_element(es[j]) end
-                            ch:replace_message(m,copy)
-                            nextFrames[m.id]=frameKey
+                            local copy=prefixCopy(m,es,first)
+                            if copy then
+                                appendPaint(copy,es[first],chars,
+                                            es[last].trailing_space,p,stops)
+                                for j=last+1,#es do copy:append_element(es[j]) end
+                                ch:replace_message(m,finishCopy(copy))
+                                nextFrames[m.id]=frameKey
+                            end
                         end
                     else
                         nextFrames[m.id]=frameKey
@@ -396,13 +495,13 @@ local function animate(ch)
     lastFrames=nextFrames
 end
 
-local function animateSelectedChannel()
+local function animateSelectedChannel(now)
     local window=c2.windows.last_selected_window
     local page=window and window.notebook.selected_page
     local split=page and (page.selected_split or page:splits()[1])
     local ch=split and split.channel
     if ch and ch:is_twitch_channel() then
-        animate(ch)
+        animate(ch,now)
     else
         animationChannel=nil
         lastFrames={}
@@ -418,61 +517,122 @@ local function requestPaint(id)
         else pending[id]=tick+40 end
     end)
 end
-local function scan(ch,active)
-    if not ch:is_twitch_channel() then return end
-    local messages=ch:message_snapshot(active and 120 or 30)
-    for i=#messages,1,-1 do
-        local m=messages[i]
-        local id=m.user_id
-        if id:match("^%d+$") and m.id~="" and not seen[m.id] then
+-- Keep startup and the GUI responsive. Chat connection has priority.
+local seenOrder={}
+local function markSeen(key)
+    if seen[key] then return end
+    seen[key]=true
+    seenOrder[#seenOrder+1]=key
+    if #seenOrder>1200 then seen[table.remove(seenOrder,1)]=nil end
+end
+local function selectedChannel()
+    local window=c2.windows.last_selected_window
+    local page=window and window.notebook.selected_page
+    local split=page and (page.selected_split or page:splits()[1])
+    local channel=split and split.channel
+    if channel and channel:is_twitch_channel() then return channel end
+end
+local function scan(ch,messages,background)
+    local replacements=0
+    local name=ch:get_name()
+    for pass=1,2 do
+        for i=#messages,1,-1 do
+            local m=messages[i]
+            local id=m.user_id
             local holder=badges[id] or staff[id]
-            local a=assigned[id]
-            if type(pending[id])=="number" and tick>=pending[id] then pending[id]=nil end
-            if holder then
-                prepareIcon(staff[id],true)
-                prepareIcon(badges[id],false)
-            end
-            if not a and not pending[id] and busy<(holder and 8 or 2) and (holder or (active and i>#messages-20)) then
-                requestPaint(id)
-            end
-            if not holder or (iconReady(staff[id]) and iconReady(badges[id])) then
-                if holder or styles[a] then decorate(ch,m,id,styles[a]) end
-                if a=="-" or styles[a] then seen[m.id]=true end
+            local key=name..":"..m.id
+            if (pass==1 and holder or pass==2 and not holder and not background and i>#messages-10)
+               and id:match("^%d+$") and m.id~="" and not seen[key] then
+                local a=assigned[id]
+                if type(pending[id])=="number" and tick>=pending[id] then pending[id]=nil end
+                if holder then
+                    prepareIcon(staff[id],true)
+                    prepareIcon(badges[id],false)
+                end
+                if next(styles) and not a and not pending[id] and busy==0 and #httpQueue==0
+                   and iconQueued==0 and not networkActive and tick>=nextNetworkTick then
+                    requestPaint(id)
+                end
+                if not holder or (iconReady(staff[id]) and iconReady(badges[id])) then
+                    if holder or styles[a] then
+                        local ok,changed=pcall(decorate,ch,m,id,styles[a])
+                        if not ok then
+                            print("RTE message:",changed)
+                            markSeen(key)
+                        elseif changed then
+                            replacements=replacements+1
+                        end
+                    end
+                    if a=="-" or styles[a] then markSeen(key) end
+                end
+                if replacements>=(background and 1 or 2) then return end
             end
         end
     end
 end
+local backgroundIndex=0
+local function scanBackground(active)
+    local channels={}
+    local activeName=active:get_name()
+    local included={[activeName]=true}
+    for _,window in pairs(c2.windows:all()) do
+        local nb=window.notebook
+        for i=0,nb.page_count-1 do
+            local page=nb:page_at(i)
+            if page then
+                for _,split in pairs(page:splits()) do
+                    local ch=split.channel
+                    if ch:is_twitch_channel() and not included[ch:get_name()] then
+                        channels[#channels+1]=ch
+                        included[ch:get_name()]=true
+                    end
+                end
+            end
+        end
+    end
+    if #channels>0 then
+        backgroundIndex=backgroundIndex%#channels+1
+        local ch=channels[backgroundIndex]
+        scan(ch,ch:message_snapshot(20),true)
+    end
+end
+local nextRefresh=5
 local function loop()
     tick=tick+1
-    if tick%1800==0 then assigned={};images={};refresh()
-    elseif tick%60==0 and (not next(badges) or not next(styles)) then refresh() end
-    if tick%600==0 then seen={} end
-    for _,w in pairs(c2.windows:all()) do
-        local nb=w.notebook
-        local function page(pg,active)
-            if pg then
-                for _,s in pairs(pg:splits()) do scan(s.channel,active) end
-            end
-        end
-        page(nb.selected_page,true)
-        if tick%4==0 then
-            for i=0,nb.page_count-1 do page(nb:page_at(i),false) end
-        end
+    local ch=selectedChannel()
+    local messages=ch and ch:message_snapshot(30) or {}
+    -- No RTE traffic before a chat message has arrived.
+    local hasChat=false
+    for i=#messages,1,-1 do
+        if messages[i].user_id:match("^%d+$") then hasChat=true;break end
     end
+    if not hasChat then return end
+    if tick>=nextRefresh and not networkActive and #httpQueue==0 then
+        nextRefresh=tick+(next(badges) and next(styles) and 900 or 30)
+        assigned={}; pending={}; busy=0; seen={}; seenOrder={}
+        refresh()
+    end
+    if next(badges) or next(staff) then
+        scan(ch,messages)
+        if tick%2==0 then scanBackground(ch) end
+    end
+    pumpGet()
+    pumpIcons()
 end
--- One timer owns both jobs, so frame replacement and scanning cannot overlap.
-local nextScan=0
+-- Keep the slow network scanner and animation on a shared timer.
+local timerTime=0
+local nextScan=2000
 local function run()
-    local now=c2.DateTime.current_utc():to_unix_milliseconds()
-    if now>=nextScan then
-        nextScan=now+500
+    timerTime=timerTime+animationInterval
+    if timerTime>=nextScan then
+        nextScan=timerTime+2000
         local ok,err=pcall(loop)
         if not ok then print("RTE:",err) end
     end
-    local ok,err=pcall(animateSelectedChannel)
-    if not ok then print("RTE animation:",err) end
+    if next(assigned) then
+        local ok,err=pcall(animateSelectedChannel,timerTime)
+        if not ok then print("RTE animation:",err) end
+    end
     c2.later(run,animationInterval)
 end
-refresh()
 c2.later(run,animationInterval)
-
