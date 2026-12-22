@@ -1,0 +1,14 @@
+{
+  "name": "ReYohoho RTE",
+  "description": "Значки и цвета ников ReYohoho для Twitch",
+  "authors": [
+    "OpenAI Codex"
+  ],
+  "version": "0.2.0",
+  "license": "MIT",
+  "permissions": [
+    {
+      "type": "Network"
+    }
+  ]
+}
