@@ -27,17 +27,26 @@ local function catalog(path,target)
     end)
 end
 local palettes=require("palettes")
+local okAnimations, animations=pcall(require,"animations")
+if not okAnimations or type(animations)~="table" then animations={} end
+local function paletteStops(hex)
+    if type(hex)~="string" or #hex<6 or #hex%6~=0 then return nil end
+    local stops={}
+    for i=1,#hex,6 do
+        local rgb=tonumber(hex:sub(i,i+5),16)
+        if not rgb then return nil end
+        stops[#stops+1]={at=(i-1)/math.max(1,#hex-6),color=rgb*256+255}
+    end
+    return stops
+end
 local function applyPalette(v)
-    local hex=palettes[v.id]
+    local hex=palettes[v.id] or (animations[v.id] and animations[v.id].frames[1])
     if not hex then
         local s=type(v.shadows)=="table" and v.shadows[1]
         if s and s.color then v.stops={{at=0,color=s.color},{at=1,color=0xffffffff}} end
         return
     end
-    v.stops={}
-    for i=1,#hex,6 do
-        v.stops[#v.stops+1]={at=(i-1)/(#hex-6),color=tonumber(hex:sub(i,i+5),16)*256+255}
-    end
+    v.stops=paletteStops(hex)
 end
 local function refresh()
     catalog("badge-users",badges)
@@ -238,41 +247,166 @@ local function icon(m, url, isStaff)
 end
 
 
-local function decorate(ch,m,id,p)
-    local es=m:elements()
-    local pos,hasBadge
+-- Mark generated glyphs. Links are retained so native 7TV effects and
+-- username interaction continue to work.
+local paintMarker="ReYohoho Paint"
+
+local function usernameRun(es)
+    local hasStaff,hasBadge=false,false
     for i=1,#es do
         local e=es[i]
-        if e.tooltip=="ReYohoho" or e.tooltip=="ReYohoho Staff" then hasBadge=true; if not p then return end end
-        if e.type=="text" and e.flags==c2.MessageElementFlag.Username then pos=i;break end
+        if e.tooltip=="ReYohoho Staff" then hasStaff=true end
+        if e.tooltip=="ReYohoho" then hasBadge=true end
+        if e.type=="text" and e.flags==c2.MessageElementFlag.Username then
+            local last=i
+            local marked=e.tooltip==paintMarker
+            if marked then
+                while last<#es and es[last+1].tooltip==paintMarker and
+                      es[last+1].flags==c2.MessageElementFlag.Username do
+                    last=last+1
+                end
+            elseif i<#es and es[i+1].flags==c2.MessageElementFlag.Username then
+                return nil
+            end
+            return i,last,marked,hasStaff,hasBadge
+        end
     end
-    if not pos then return end
-    if pos<#es and es[pos+1].flags==c2.MessageElementFlag.Username then return end
-    local nick=es[pos]
+end
+
+local function usernameChars(es,first,last,marked)
+    local parts={}
+    for i=first,last do
+        local words={}
+        for _,word in pairs(es[i].words) do words[#words+1]=word end
+        local text=table.concat(words," ")
+        if marked and text=="" then text=" " end
+        parts[#parts+1]=text
+    end
+    local chars={}
+    for c in table.concat(parts):gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        chars[#chars+1]=c
+    end
+    return chars
+end
+
+local function appendPaint(copy,nick,chars,trailing,p,stops)
+    for i,c in ipairs(chars) do
+        local x=(i-1)/math.max(1,#chars-1)
+        if p["function"]=="RADIAL_GRADIENT" then x=math.abs(2*x-1)
+        elseif (p.angle or 90)%360>180 then x=1-x end
+        copy:append_element({
+            type="text",text=c,style=nick.style,flags=nick.flags,
+            color=color(stops,x),link=nick.link,
+            trailing_space=i==#chars and trailing
+        })
+        -- Chatterino's API clears the initial tooltip when a link is set.
+        local dst=copy:elements()
+        dst[#dst].tooltip=paintMarker
+    end
+end
+
+local function decorate(ch,m,id,p)
+    local es=m:elements()
+    local first,last,marked,hasStaff,hasBadge=usernameRun(es)
+    if not first then return end
+    local addStaff=staff[id] and not hasStaff
+    local addBadge=badges[id] and not hasBadge
+    local addPaint=p and not marked
+    if not addStaff and not addBadge and not addPaint then return end
+
+    local chars=addPaint and usernameChars(es,first,last,marked)
+    if addPaint and #chars==0 then return end
     local copy=m:clone()
     local dst=copy:elements()
-    for i=#dst,pos,-1 do dst:erase(i) end
-    if not hasBadge then
-        icon(copy,staff[id],true)
-        icon(copy,badges[id],false)
+    for i=#dst,first,-1 do dst:erase(i) end
+    if addStaff then icon(copy,staff[id],true) end
+    if addBadge then icon(copy,badges[id],false) end
+    if addPaint then
+        appendPaint(copy,es[first],chars,es[last].trailing_space,p,p.stops)
+    else
+        for i=first,last do copy:append_element(es[i]) end
     end
-    if p then
-        local parts={}
-        for _,word in pairs(nick.words) do parts[#parts+1]=word end
-        local text=table.concat(parts," ")
-        local chars={}
-        for c in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do chars[#chars+1]=c end
-        if #chars==0 then return end
-        for i,c in ipairs(chars) do
-            local x=(i-1)/math.max(1,#chars-1)
-            if p["function"]=="RADIAL_GRADIENT" then x=math.abs(2*x-1)
-            elseif (p.angle or 90)%360>180 then x=1-x end
-            copy:append_element({type="text",text=c,style=nick.style,flags=nick.flags,
-                color=color(p.stops,x),link=nick.link,trailing_space=i==#chars and nick.trailing_space})
-        end
-    else copy:append_element(nick) end
-    for i=pos+1,#es do copy:append_element(es[i]) end
+    for i=last+1,#es do copy:append_element(es[i]) end
     ch:replace_message(m,copy)
+end
+
+local maxAnimatedMessages=6
+local animationSnapshot=40
+local animationInterval=200
+local frameCache={}
+local lastFrames={}
+local animationChannel
+
+local function frameFor(id,now)
+    local a=animations[id]
+    if type(a)~="table" or type(a.frames)~="table" or #a.frames<2 or
+       type(a.period)~="number" or a.period<=0 then return nil end
+    local index=math.floor((now%a.period)/a.period*#a.frames)+1
+    local hex=a.frames[index]
+    local cached=frameCache[id]
+    if not cached or cached.hex~=hex then
+        cached={hex=hex,stops=paletteStops(hex)}
+        frameCache[id]=cached
+    end
+    return index,cached.stops
+end
+
+local function animate(ch)
+    local name=ch:get_name()
+    if name~=animationChannel then
+        animationChannel=name
+        lastFrames={}
+    end
+    local now=c2.DateTime.current_utc():to_unix_milliseconds()
+    local messages=ch:message_snapshot(animationSnapshot)
+    local nextFrames={}
+    local count=0
+    for i=#messages,1,-1 do
+        local m=messages[i]
+        local paintId=assigned[m.user_id]
+        local p=styles[paintId]
+        if m.id~="" and p and p["function"]=="URL" and animations[paintId] then
+            local index,stops=frameFor(paintId,now)
+            if stops then
+                local es=m:elements()
+                local first,last,marked=usernameRun(es)
+                if first and marked then
+                    count=count+1
+                    local frameKey=paintId..":"..index
+                    if lastFrames[m.id]~=frameKey then
+                        local chars=usernameChars(es,first,last,true)
+                        if #chars>0 then
+                            local copy=m:clone()
+                            local dst=copy:elements()
+                            for j=#dst,first,-1 do dst:erase(j) end
+                            appendPaint(copy,es[first],chars,
+                                        es[last].trailing_space,p,stops)
+                            for j=last+1,#es do copy:append_element(es[j]) end
+                            ch:replace_message(m,copy)
+                            nextFrames[m.id]=frameKey
+                        end
+                    else
+                        nextFrames[m.id]=frameKey
+                    end
+                    if count>=maxAnimatedMessages then break end
+                end
+            end
+        end
+    end
+    lastFrames=nextFrames
+end
+
+local function animateSelectedChannel()
+    local window=c2.windows.last_selected_window
+    local page=window and window.notebook.selected_page
+    local split=page and (page.selected_split or page:splits()[1])
+    local ch=split and split.channel
+    if ch and ch:is_twitch_channel() then
+        animate(ch)
+    else
+        animationChannel=nil
+        lastFrames={}
+    end
 end
 local function requestPaint(id)
     busy=busy+1
@@ -313,7 +447,6 @@ local function loop()
     if tick%1800==0 then assigned={};images={};refresh()
     elseif tick%60==0 and (not next(badges) or not next(styles)) then refresh() end
     if tick%600==0 then seen={} end
-    if not next(badges) then return end
     for _,w in pairs(c2.windows:all()) do
         local nb=w.notebook
         local function page(pg,active)
@@ -327,10 +460,19 @@ local function loop()
         end
     end
 end
+-- One timer owns both jobs, so frame replacement and scanning cannot overlap.
+local nextScan=0
 local function run()
-    local ok,err=pcall(loop)
-    if not ok then print("RTE:",err) end
-    c2.later(run,500)
+    local now=c2.DateTime.current_utc():to_unix_milliseconds()
+    if now>=nextScan then
+        nextScan=now+500
+        local ok,err=pcall(loop)
+        if not ok then print("RTE:",err) end
+    end
+    local ok,err=pcall(animateSelectedChannel)
+    if not ok then print("RTE animation:",err) end
+    c2.later(run,animationInterval)
 end
 refresh()
-c2.later(run,500)
+c2.later(run,animationInterval)
+
